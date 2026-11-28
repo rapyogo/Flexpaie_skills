@@ -153,6 +153,7 @@ class FlexPayService
                 'is_pending'   => FlexPayStatus::isPending($statusCode),
                 'is_failed'    => FlexPayStatus::isFailed($statusCode),
                 'amount'       => isset($tx['amount']) ? (float) $tx['amount'] : null,
+                'currency'     => isset($tx['currency']) ? strtoupper((string) $tx['currency']) : null,
                 'channel'      => $tx['channel'] ?? null,
                 'raw'          => $data,
             ];

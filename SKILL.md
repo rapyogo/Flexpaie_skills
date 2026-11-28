@@ -1,27 +1,81 @@
 ---
 name: flexpay-mobile-money
-description: Guide d'architecture universel par Michel Bengana pour int�grer FlexPay.cd Mobile Money dans N'IMPORTE QUEL langage (PHP, Node.js, Python, Java...). Couvre les concepts techniques (Polling, Webhooks, S�curit�) avec des exemples en PHP, Laravel (Firestore) et Next.js.
+description: Guide d'architecture universel par Michel Bengana pour intégrer FlexPay.cd Mobile Money dans N'IMPORTE QUEL langage (PHP, Node.js, Python, Java...). Couvre les concepts techniques (Polling, Webhooks, Sécurité) avec des exemples en PHP, Laravel (Firestore) et Next.js.
 ---
 
 # FlexPay Mobile Money Integration
 
 
-> **Con�u et partag� par : Michel Bengana**
+> **Conçu et partagé par : Michel Bengana**
 >
-> *Mon objectif est que cette comp�tence facilite l'int�gration de FlexPaie pour tous les d�veloppeurs, **peu importe le langage ou le framework qu'ils utilisent** (Node.js, Python, Java, Go, etc.). Ce document standardise l'architecture, les processus m�tier et les **termes techniques universels** (Initiation, Polling, Callback / Webhook, Idempotence). Les extraits de code en PHP, Laravel et Next.js servent de r�f�rence, mais la logique est transposable partout.*
+> *Mon objectif est que cette compétence facilite l'intégration de FlexPaie pour tous les développeurs, **peu importe le langage ou le framework qu'ils utilisent** (Node.js, Python, Java, Go, etc.). Ce document standardise l'architecture, les processus métier et les **termes techniques universels** (Initiation, Polling, Callback / Webhook, Idempotence). Les extraits de code en PHP, Laravel et Next.js servent de référence, mais la logique est transposable partout.*
 ## Overview
 
-FlexPay.cd is a DRC payment gateway that processes Mobile Money (Airtel Money, M-Pesa, AfriMoney, Orange Money) and bank card payments. This skill covers the **complete Mobile Money integration pattern** � from service layer to checkout UI to callback handling � extracted from a production ticketing platform.
+FlexPay.cd is a DRC payment gateway that processes Mobile Money (Airtel Money, M-Pesa, AfriMoney, Orange Money) and bank card payments. This skill covers the **complete Mobile Money integration pattern** — from service layer to checkout UI to callback handling — extracted from a production ticketing platform.
 
 **Core principle:** The integration follows a three-step async pattern: (1) initiate payment via FlexPay API ? (2) user confirms push notification on their phone ? (3) FlexPay calls back or you poll to finalize. Every API interaction is logged to an audit table.
+
+## ⚠️ Retours terrain — vérifiés en production (RapyoPay, novembre 2026)
+
+Les docs FlexPay se contredisent (« API de Paiement » v1.5, « Corporate » v2.0, « Card » v1.1, « Payout » v1.03).
+Ces règles viennent de paiements réels ; elles priment sur les exemples plus bas en cas de doute.
+Légende : **[vérifié]** observé en production · **[doc]** écrit dans une doc, non observé · **[hypothèse]**.
+
+### Encaissement Mobile Money (`paymentService`, type 1)
+- Envoyer **`callbackUrl` ET `callback_url`** (v1.5 vs Corporate v2.0) : aucun effet de bord **[vérifié]**.
+- **Les avis peuvent s'arrêter sans prévenir** (aucun avis du 16/11 au 22/11/2026). Ne jamais dépendre du rappel :
+  tâche planifiée qui relit la Check des paiements en attente (ex. de 2 min à 2 h), en plus du polling de la page **[vérifié]**.
+- **Ne jamais créditer ni faire échouer sur la foi du corps du rappel** : il ne prouve rien (n'importe qui peut
+  l'envoyer). Le rappel sert de signal ; la décision vient TOUJOURS de la Check côté serveur **[vérifié]**.
+- Corps réel d'un avis (clés observées sur 150 avis) : `amount, amountCustomer, channel, code, createdAt, currency,
+  orderNumber, phone, provider_reference, reference`. `amount` = montant marchand, `amountCustomer` = payé par le client **[vérifié]**.
+
+### Check transaction
+- `GET {API}/api/rest/v1/check/{orderNumber}`. Le `code` de l'**enveloppe** décrit l'appel d'API, **pas** le paiement :
+  seul `transaction.status` compte ; sans objet `transaction` → rester en attente (un `code: "1"` d'enveloppe veut dire
+  « erreur / introuvable », pas « paiement échoué ») **[vérifié]**.
+- `transaction.status` : `0` réussi · `1` échoué · `2` en attente · `3` à rembourser · `4` remboursé · `5` annulé par
+  le marchand **[doc v1.5]**. Traiter 1, 3, 4, 5 comme échec ; un paiement déjà réussi ne repasse JAMAIS en échec.
+- `transaction` contient `amount` et `currency` : **comparer au paiement enregistré** (CDF à l'unité, USD à 2 décimales)
+  et refuser de créditer en cas d'écart (laisser en attente pour vérification manuelle, pas d'échec automatique).
+  Sur 147 avis réels (51 CDF, 96 USD), `amount` = montant du paiement à chaque fois : la règle ne bloque rien de légitime **[vérifié]**.
+- Réponse ambiguë (coupure, 5xx, JSON illisible) : laisser en attente, jamais « échoué » (le client a pu être débité).
+- Jeton refusé : 401/403, ou message contenant « token » avec un 5xx ou le code 1 (« Un problème avec votre token »,
+  « The Token's Signature resulted invalid ») → échec immédiat de l'initiation + alerte admin. Un jeton RECOPIÉ peut
+  être refusé : le **régénérer** chez FlexPay **[vérifié]**.
+
+### Carte bancaire
+- `https://cardpayment.flexpay.cd/v2/pay` (doc Card v1.1) est **inutilisable** : en JSON → page HTML « Votre token est
+  vide » ; en formulaire → page de paiement HTML complète qui **recopie le jeton marchand en clair**
+  (`payment_type2[authorization]`) : ne jamais l'envoyer au navigateur **[vérifié]**. Erreurs en HTML avec HTTP 200.
+- `cardpayment.flexpay.cd/confirm-payment` en serveur à serveur : « Oops… » (marche seulement dans leur page) **[vérifié]**.
+- Voie qui progresse : `paymentService` **type 2**, jeton en en-tête seulement. Aucune doc ne nomme les champs carte ;
+  les erreurs de validation mettent le motif dans `code` (`message: null`), un refus = `{"code":"1","message":"La transaction n'a pas réussi…"}`.
+  Dernier essai refusé : 3-D Secure supposé **[hypothèse]**. PCI-DSS à la charge du marchand qui saisit la carte.
+
+### Décaissement (module PayoutService, doc v1.03)
+- Identifiants PROPRES au module (≠ jeton d'encaissement) : `POST https://payout.flexpaie.com/api/v1/auth/authenticate`
+  `{username, password}` → `{code:"0", token:"Bearer …", expire_in}` **[vérifié]**.
+- Envoi `POST …/api/v1/merchant/pay` (`merchant`, `type:"1"`, `reference`, `amount`, `currency`, `customer`,
+  `description`, `callback_url`) ; statuts `0XX0`…`0XX5`, `0XX4` = jeton **[doc]**. Solde `GET …/merchant/balance/{merchant}` :
+  **`balances: []`** quand le compte n'est pas approvisionné (pas une erreur) **[vérifié]**.
+- Jeton gardé jusqu'à `expire_in` − 1 min ; sur 401 ou `0XX4`, UNE seule nouvelle tentative, jamais sur une autre réponse
+  (risque de double versement). Issue inconnue d'un versement : le laisser « en cours », ne JAMAIS relancer
+  automatiquement ; un nouveau versement est refusé tant que le précédent n'est pas conclu chez le prestataire.
+- **Aucune API de remboursement** n'est utilisée/documentée côté intégration : un remboursement au payeur se fait à la
+  main (Mobile Money), l'application ne fait que la correction comptable.
+
+### Sécurité des journaux
+- Ne jamais journaliser une réponse brute sans masquer `Bearer …` (des réponses carte contiennent le jeton) ; carte :
+  4 derniers chiffres seulement, jamais CVV ni date **[vérifié : 3 lignes à nettoyer en prod]**.
 
 ## When to Use
 
 ```
 User needs Mobile Money payments?
-+- DRC/RDC market? ? Use FlexPay
-+- Other African markets? ? Adapt provider, keep pattern
-+- Global Stripe-like? ? Different skill needed
++- DRC/RDC market? → Use FlexPay
++- Other African markets? → Adapt provider, keep pattern
++- Global Stripe-like? → Different skill needed
 ```
 
 **Symptoms that trigger this skill:**
@@ -32,7 +86,7 @@ User needs Mobile Money payments?
 - "Need simulated payment mode for local dev"
 
 **When NOT to use:**
-- Card payments only (FlexPay card flow is form-encoded POST, not JSON � different pattern)
+- Card payments only (FlexPay card flow is form-encoded POST, not JSON — different pattern)
 - Non-PHP backends (adapt the pattern, but code is PHP-specific)
 - Real-time/synchronous payments (Mobile Money is inherently async)
 
@@ -40,42 +94,43 @@ User needs Mobile Money payments?
 
 ```
 +----------+     +--------------+     +-------------+     +--------------+
-�  Client   �----?�  Checkout    �----?�  FlexPay API �----?�  User Phone  �
-� (Browser) �     �  Controller  �     �  /paymentSvc �     �  (Push MSG)  �
+│  Client   │────►  Checkout    │────►  FlexPay API │────►  User Phone  │
+│ (Browser) │     │  Controller  │     │  /paymentSvc │     │  (Push MSG)  │
 +----------+     +--------------+     +-------------+     +--------------+
-       �                �                      �                    �
-       �          +-----?------+        +------?------+            �
-       �          �  Pending    �        �  Callback   �?-----------+
-       �          �  Page (poll)�        �  Controller �  (async)
-       �          +------------+        +-------------+
-       �                �                      �
+       │                │                      │                    │
+       │          +-----?------+        +------?------+            │
+       │          │  Pending    │        │  Callback   │◄───────----+
+       │          │  Page (poll)│        │  Controller │  (async)
+       │          +------------+        +-------------+
+       │                │                      │
        ?                ?                      ?
 +-----------------------------------------------------+
-�                  Finalize Transaction                �
-�  payments.status=completed  tickets.status=paid      �
-�  QR generated  stock decremented  email sent         �
+│                  Finalize Transaction                │
+—  payments.status=completed  tickets.status=paid      —
+│  QR generated  stock decremented  email sent         │
 +-----------------------------------------------------+
 ```
 
 ## Environment Configuration
 
 ```ini
-# .env � FlexPay configuration
+# .env — FlexPay configuration
 FLEXPAY_MERCHANT_CODE=SIMULATED    # "SIMULATED" for local dev, real code for prod
 FLEXPAY_API_URL=https://backend.flexpay.cd/api/rest/v1
 FLEXPAY_API_TOKEN=                 # JWT token (with or without "Bearer " prefix)
 FLEXPAY_CHECK_URL=https://backend.flexpay.cd/api/rest/v1/check
 FLEXPAY_CALLBACK_URL=${APP_URL}/callback/flexpay
 
-# Card (optional � different endpoint, form-encoded)
+# Card (optional — different endpoint, form-encoded)
+# ⚠️ Voir « Retours terrain » : cardpayment.flexpay.cd/v2/pay renvoie une page HTML qui expose le jeton ; ne pas l'utiliser.
 FLEXPAY_CARD_API_URL=https://cardpayment.flexpay.cd/v2/pay
 FLEXPAY_CARD_MERCHANT=
 FLEXPAY_CARD_TOKEN=
 
-# Payout (optional � merchant to Mobile Money wallet)
+# Payout (optional — merchant to Mobile Money wallet)
 FLEXPAY_PAYOUT_URL=https://backend.flexpay.cd/api/rest/v1/merchantPayOutService
 
-# Security (production � configure AT LEAST one)
+# Security (production — configure AT LEAST one)
 FLEXPAY_IP_WHITELIST=              # Comma-separated FlexPay source IPs
 FLEXPAY_CALLBACK_TOKEN=            # Shared secret for callback verification
 ```
@@ -136,10 +191,10 @@ CREATE TABLE flexpay_transactions (
 
 The service encapsulates all HTTP communication with FlexPay. Key design decisions:
 
-- **Simulated mode:** When `FLEXPAY_MERCHANT_CODE=SIMULATED`, no real API calls are made � synthetic success responses are returned. This allows full checkout flow testing without real money.
+- **Simulated mode:** When `FLEXPAY_MERCHANT_CODE=SIMULATED`, no real API calls are made — synthetic success responses are returned. This allows full checkout flow testing without real money.
 - **Token normalization:** `normalizeToken()` auto-prepends `Bearer ` if missing, handles both config styles.
 - **Phone normalization:** `normalizePhone()` strips non-digits, handles `00`/`0` prefixes, defaults to `243` (DRC country code).
-- **SSL verification:** Always enabled (`CURLOPT_SSL_VERIFYPEER=true`) � this is a payment partner, never disable in production.
+- **SSL verification:** Always enabled (`CURLOPT_SSL_VERIFYPEER=true`) — this is a payment partner, never disable in production.
 - **Debug logging:** Non-production environments log requests/responses via `error_log()`.
 
 ```php
@@ -244,7 +299,7 @@ class FlexPayService
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_TIMEOUT, 30);
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);   // Toujours v�rifier SSL
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);   // Toujours vérifier SSL
         if ($method === 'POST') {
             curl_setopt($ch, CURLOPT_POST, true);
             $headers[] = 'Content-Type: application/json';
@@ -304,7 +359,7 @@ class FlexPayService
 
 ### 2. Transaction Audit Log (FlexPayTransaction model)
 
-**Every single API interaction is logged.** This is non-negotiable � without it, debugging payment issues is impossible.
+**Every single API interaction is logged.** This is non-negotiable — without it, debugging payment issues is impossible.
 
 ```php
 class FlexPayTransaction
@@ -346,14 +401,14 @@ class FlexPayTransaction
 The checkout follows a strict sequence. Never skip steps.
 
 ```
-1. show()         ? Display checkout form (ticket type, quantity, phone)
-2. start()        ? Validate CSRF + stock + phone ? Create pending Payment + Ticket ?
-                    Initiate FlexPay ? Log transaction ? Redirect to pending
-3. pending()      ? Show "Confirm on your phone" page with JS polling
-4. pollStatus()   ? JSON endpoint: check FlexPay status every 3s ? finalize on success
-5. success()      ? Show confirmation with QR code
-   cancel()       ? User cancelled
-   decline()      ? Payment declined
+1. show()         → Display checkout form (ticket type, quantity, phone)
+2. start()        → Validate CSRF + stock + phone → Create pending Payment + Ticket →
+                    Initiate FlexPay → Log transaction → Redirect to pending
+3. pending()      → Show "Confirm on your phone" page with JS polling
+4. pollStatus()   → JSON endpoint: check FlexPay status every 3s → finalize on success
+5. success()      → Show confirmation with QR code
+   cancel()       → User cancelled
+   decline()      → Payment declined
 ```
 
 **Key implementation details for `start()`:**
@@ -364,9 +419,9 @@ public function start(array $params = []): void
     Auth::requireAuth();
     $user = Auth::user();
 
-    // 1. CSRF protection � ALWAYS verify before any payment operation
+    // 1. CSRF protection — ALWAYS verify before any payment operation
     if (!Session::verifyCsrfToken($_POST['csrf_token'] ?? '')) {
-        Session::setFlash('error', 'Session invalide, veuillez r�essayer.');
+        Session::setFlash('error', 'Session invalide, veuillez réessayer.');
         $this->redirect('/event/' . $params['slug']);
     }
 
@@ -419,7 +474,7 @@ public function start(array $params = []): void
     if (!$ok) {
         Ticket::markCancelled($ticketId);
         Payment::updateStatus($paymentId, 'failed');
-        Session::setFlash('error', '�chec du paiement: ' . ($resp['data']['message'] ?? 'Erreur inconnue'));
+        Session::setFlash('error', 'Échec du paiement: ' . ($resp['data']['message'] ?? 'Erreur inconnue'));
         $this->redirect('/event/' . $event['slug']);
     }
 
@@ -431,7 +486,7 @@ public function start(array $params = []): void
 
 ### 4. Polling Mechanism (pending.php + pollStatus)
 
-The pending page polls a JSON endpoint every 3 seconds. This is the **client-side resolution path** � the callback is the server-side path. Both can trigger finalization; the atomic status update prevents double-processing.
+The pending page polls a JSON endpoint every 3 seconds. This is the **client-side resolution path** — the callback is the server-side path. Both can trigger finalization; the atomic status update prevents double-processing.
 
 **JavaScript polling (in the pending view):**
 
@@ -453,11 +508,11 @@ The pending page polls a JSON endpoint every 3 seconds. This is the **client-sid
           return;
         }
         if (j.status === 'failed' || j.status === 'cancelled') {
-          showError('Paiement �chou�.');
+          showError('Paiement échoué.');
           return;
         }
         if (attempts >= maxAttempts) {
-          showError('D�lai d�pass�. Contactez le support.');
+          showError('Délai dépassé. Contactez le support.');
           return;
         }
         setTimeout(check, 3000);
@@ -502,10 +557,16 @@ public function pollStatus(array $params = []): void
             'raw_response' => $resp['raw_response'],
         ]);
 
-        $txStatus = $resp['data']['transaction']['status'] ?? null;
-        if ($txStatus === '0') {
+        $tx = $resp['data']['transaction'] ?? null;
+        $txStatus = isset($tx['status']) ? (string) $tx['status'] : null;
+        // Montant et devise confirmés par FlexPay = ceux du paiement, sinon on ne crédite pas (vérification manuelle).
+        $sameAmount = isset($tx['amount']) && round((float) $tx['amount'], 2) === round((float) $payment['amount'], 2);
+        $sameCurrency = empty($tx['currency']) || strtoupper((string) $tx['currency']) === strtoupper((string) $payment['currency']);
+        if ($txStatus === '0' && $sameAmount && $sameCurrency) {
             self::finalize($paymentId);  // Success
-        } elseif ($txStatus === '1') {
+        } elseif ($txStatus === '0') {
+            error_log("FlexPay: écart de montant/devise pour le paiement $paymentId, laissé en attente");
+        } elseif (in_array($txStatus, ['1', '3', '4', '5'], true)) {
             Payment::updateStatus($paymentId, 'failed');
             Ticket::markCancelled((int) $payment['ticket_id']);
         }
@@ -559,7 +620,7 @@ class CallbackController extends Controller
             $payment = Payment::findByReference($reference);
         }
 
-        // 4. ALWAYS log � even unknown payments � for audit trail
+        // 4. ALWAYS log — even unknown payments — for audit trail
         FlexPayTransaction::log([
             'direction' => 'callback',
             'order_number' => $orderNumber,
@@ -579,20 +640,25 @@ class CallbackController extends Controller
             return;
         }
 
-        // 5. Replay protection � only process pending payments
+        // 5. Replay protection — only process pending payments
         if ($payment['status'] !== 'pending') {
             http_response_code(200);
             echo 'already processed';
             return;
         }
 
-        // 6. Process result
-        if ((string) $code === '0') {
+        // 6. Le corps du rappel ne prouve rien : la décision vient de la Check (vérifié en production).
+        $resp = (new FlexPayService())->checkTransaction($payment['flexpay_order_number'] ?: (string) $orderNumber);
+        $tx = $resp['data']['transaction'] ?? null;
+        $txStatus = isset($tx['status']) ? (string) $tx['status'] : null;
+        $sameAmount = isset($tx['amount']) && round((float) $tx['amount'], 2) === round((float) $payment['amount'], 2);
+        if ($txStatus === '0' && $sameAmount) {
             CheckoutController::finalize((int) $payment['id'], $channel);
-        } else {
+        } elseif (in_array($txStatus, ['1', '3', '4', '5'], true)) {
             Payment::updateStatus((int) $payment['id'], 'failed', $channel);
             Ticket::markCancelled((int) $payment['ticket_id']);
         }
+        // Sinon (en attente, ambigu, écart de montant) : rien ne change ; le polling ou la tâche planifiée reprendra.
 
         http_response_code(200);
         echo 'OK';
@@ -600,7 +666,7 @@ class CallbackController extends Controller
 }
 ```
 
-### 6. Finalize � Atomic Completion
+### 6. Finalize — Atomic Completion
 
 `finalize()` is called from two paths (poll + callback). It MUST be idempotent and race-condition safe.
 
@@ -609,10 +675,10 @@ public static function finalize(int $paymentId, ?string $channel = null): void
 {
     $payment = Payment::findById($paymentId);
     if (!$payment || $payment['status'] === 'completed') {
-        return;  // Already finalized � idempotent
+        return;  // Already finalized — idempotent
     }
 
-    // Atomic flip � prevents race between poll and callback
+    // Atomic flip — prevents race between poll and callback
     if (!Payment::updateStatusAtomically($paymentId, 'completed', $channel)) {
         return;  // Another process already finalized this
     }
@@ -640,21 +706,21 @@ public static function finalize(int $paymentId, ?string $channel = null): void
 
 ### Critical (must have in production)
 
-1. **CSRF on all payment forms** � Verify `Session::verifyCsrfToken()` before any money-moving operation
-2. **Callback verification** � IP whitelist OR shared secret token (see `callerIsTrusted()` above). Never trust unverified callbacks in production (CWE-345)
-3. **Replay protection** � `updateStatusAtomically()` ensures `pending ? completed` transition happens exactly once
-4. **SSL verification** � `CURLOPT_SSL_VERIFYPEER=true` always (payment partner)
+1. **CSRF on all payment forms** — Verify `Session::verifyCsrfToken()` before any money-moving operation
+2. **Callback verification** — IP whitelist OR shared secret token (see `callerIsTrusted()` above). Never trust unverified callbacks in production (CWE-345)
+3. **Replay protection** — `updateStatusAtomically()` ensures `pending → completed` transition happens exactly once
+4. **SSL verification** — `CURLOPT_SSL_VERIFYPEER=true` always (payment partner)
 
 ### High Priority
-5. **Unique references** � Include timestamp + random bytes to prevent collision
-6. **Audit log** � Log every FlexPay interaction (outbound, check, callback) with raw request/response
-7. **Self-purchase block** � Organizers cannot buy their own tickets (prevents money laundering via payouts)
-8. **Stock check before FlexPay call** � Don't initiate payment if stock is insufficient
+5. **Unique references** — Include timestamp + random bytes to prevent collision
+6. **Audit log** — Log every FlexPay interaction (outbound, check, callback) with raw request/response
+7. **Self-purchase block** — Organizers cannot buy their own tickets (prevents money laundering via payouts)
+8. **Stock check before FlexPay call** — Don't initiate payment if stock is insufficient
 
 ### Medium Priority
-9. **Polling timeout** � Max 2 minutes (40 attempts � 3s), then show support contact
-10. **Idempotent finalize** � Safe to call multiple times from poll + callback
-11. **Atomic operations** � Use `WHERE status = 'pending'` guards on all status transitions
+9. **Polling timeout** — Max 2 minutes (40 attempts — 3s), then show support contact
+10. **Idempotent finalize** — Safe to call multiple times from poll + callback
+11. **Atomic operations** — Use `WHERE status = 'pending'` guards on all status transitions
 
 ## FlexPay API Reference
 
@@ -674,7 +740,7 @@ Content-Type: application/json
     "callbackUrl": "https://yourdomain.com/callback/flexpay"
 }
 
-Response: { "code": "0", "message": "Transaction envoy�e...", "orderNumber": "9bsTX7qXdpQe243815877848" }
+Response: { "code": "0", "message": "Transaction envoyée...", "orderNumber": "9bsTX7qXdpQe243815877848" }
 ```
 
 ### Check Transaction
@@ -686,14 +752,15 @@ Response: {
     "code": "0",
     "transaction": {
         "orderNumber": "...",
-        "status": "0",       // 0=success, 1=failed, 2=pending
-        "amount": "25.00",
+        "status": "0",       // 0=réussi, 1=échoué, 2=en attente, 3=à rembourser, 4=remboursé, 5=annulé (1,3,4,5 = échec)
+        "amount": "25.00",   // à comparer au paiement enregistré avant de créditer
+        "currency": "USD",
         "channel": "mpesa"
     }
 }
 ```
 
-### Callback (FlexPay ? You)
+### Callback (FlexPay → You)
 ```
 POST {FLEXPAY_CALLBACK_URL}
 Content-Type: application/json
@@ -706,21 +773,24 @@ Content-Type: application/json
     "amountCustomer": "25.50",
     "phone": "243812345678",
     "channel": "mpesa",
+    "currency": "USD",
+    "createdAt": "...",
     "provider_reference": "7KI81020PHS"
 }
 
 Your response: HTTP 200 "OK"
+⚠️ Ce corps est un SIGNAL, pas une preuve : relire la Check avant de créditer ou de faire échouer (voir « Retours terrain »).
 ```
 
-## Simulated Mode � Local Testing
+## Simulated Mode — Local Testing
 
 Set `FLEXPAY_MERCHANT_CODE=SIMULATED` in `.env`. The service returns synthetic success without network calls.
 
 **Full E2E test flow:**
 1. Register user, create event, publish
-2. Click "Acheter" ? select ticket ? enter phone ? submit
-3. Redirected to `/checkout/pending/{id}` ? JS polls every 3s
-4. Simulated check returns `status=0` ? redirect to success page
+2. Click "Acheter" → select ticket → enter phone → submit
+3. Redirected to `/checkout/pending/{id}` → JS polls every 3s
+4. Simulated check returns `status=0` → redirect to success page
 5. Verify: `payments.status=completed`, `tickets.status=paid`, `qr_code` set, `quantity_sold` incremented, `flexpay_transactions` logged
 
 ## Common Mistakes
@@ -728,48 +798,52 @@ Set `FLEXPAY_MERCHANT_CODE=SIMULATED` in `.env`. The service returns synthetic s
 | Mistake | Fix |
 |---------|-----|
 | Reusing PDO placeholders (`:phone` twice) | Use unique names: `:phone_init`, `:phone_check` (EMULATE_PREPARES=false) |
-| Not logging the FlexPay response before checking `ok` | Log FIRST, then handle error � otherwise failed attempts leave no trace |
-| Calling FlexPay before creating the payment record | Create pending payment first � if FlexPay succeeds but your DB insert fails, you lose track |
+| Not logging the FlexPay response before checking `ok` | Log FIRST, then handle error — otherwise failed attempts leave no trace |
+| Calling FlexPay before creating the payment record | Create pending payment first — if FlexPay succeeds but your DB insert fails, you lose track |
 | `CURLOPT_SSL_VERIFYPEER=false` | Always `true` for payment partners. Use staging credentials for dev, not SSL disable |
+| Crediting (or failing) on the callback body | The callback proves nothing: re-check with the Check API, decide on `transaction.status` only |
+| Reading the Check envelope `code` as the payment status | Envelope `code` = API call result; the payment status is `transaction.status` (0–5) |
+| Crediting without comparing amount/currency | Compare `transaction.amount`/`currency` with the stored payment; on mismatch leave pending for manual review |
+| Relying on callbacks only | Callbacks can stop for days: schedule a job that re-checks pending payments |
 | Not handling the `code` field as string | FlexPay returns `"0"` (string), not `0` (int). Use `(string) $code === '0'` |
-| Redirecting to success URL before finalize completes | The success page reads from DB � finalize must complete before the redirect |
+| Redirecting to success URL before finalize completes | The success page reads from DB — finalize must complete before the redirect |
 | Missing the `type: "1"` field in initiation | Without `type: 1`, FlexPay doesn't know it's Mobile Money (not card) |
-| In Next.js: calling FlexPay from Client Component | FlexPay API calls MUST go through Route Handlers or Server Actions � the token must never reach the browser |
-| In Next.js: using `fetch` directly in `"use client"` | Move the fetch to a Route Handler (`/api/checkout/route.ts`) � client fetches your endpoint, not FlexPay directly |
+| In Next.js: calling FlexPay from Client Component | FlexPay API calls MUST go through Route Handlers or Server Actions — the token must never reach the browser |
+| In Next.js: using `fetch` directly in `"use client"` | Move the fetch to a Route Handler (`/api/checkout/route.ts`) — client fetches your endpoint, not FlexPay directly |
 
 ---
 
 ## Next.js Integration (App Router)
 
-This section mirrors the PHP implementation in Next.js 14+ App Router patterns. The architecture is identical � the code is idiomatic to Next.js.
+This section mirrors the PHP implementation in Next.js 14+ App Router patterns. The architecture is identical — the code is idiomatic to Next.js.
 
 ### Project Structure
 
 ```
 src/
 +-- app/
-�   +-- api/
-�   �   +-- checkout/
-�   �   �   +-- start/route.ts        # POST � initiate payment
-�   �   �   +-- [id]/
-�   �   �       +-- status/route.ts   # GET � poll status
-�   �   �       +-- finalize/route.ts # POST � complete payment
-�   �   +-- callback/
-�   �       +-- flexpay/route.ts      # POST � FlexPay webhook (public)
-�   +-- checkout/
-�   �   +-- [eventSlug]/
-�   �   �   +-- page.tsx              # Checkout form (Client Component)
-�   �   +-- pending/
-�   �       +-- [paymentId]/
-�   �           +-- page.tsx          # Waiting page with polling
-�   +-- payment/
-�       +-- success/[id]/page.tsx
-�       +-- cancel/page.tsx
-�       +-- decline/page.tsx
+│   +-- api/
+│   │   +-- checkout/
+│   │   │   +-- start/route.ts        # POST │ initiate payment
+│   │   │   +-- [id]/
+│   │   │       +-- status/route.ts   # GET │ poll status
+│   │   │       +-- finalize/route.ts # POST │ complete payment
+│   │   +-- callback/
+│   │       +-- flexpay/route.ts      # POST │ FlexPay webhook (public)
+│   +-- checkout/
+│   │   +-- [eventSlug]/
+│   │   │   +-- page.tsx              # Checkout form (Client Component)
+│   │   +-- pending/
+│   │       +-- [paymentId]/
+│   │           +-- page.tsx          # Waiting page with polling
+│   +-- payment/
+│       +-- success/[id]/page.tsx
+│       +-- cancel/page.tsx
+│       +-- decline/page.tsx
 +-- lib/
-�   +-- flexpay.ts                    # FlexPayService (server-only)
-�   +-- db.ts                         # Prisma/Drizzle client
-�   +-- utils.ts                      # Helpers (normalizePhone, buildReference)
+│   +-- flexpay.ts                    # FlexPayService (server-only)
+│   +-- db.ts                         # Prisma/Drizzle client
+│   +-- utils.ts                      # Helpers (normalizePhone, buildReference)
 +-- prisma/
     +-- schema.prisma                 # Payment + FlexPayTransaction models
 ```
@@ -783,7 +857,7 @@ FLEXPAY_API_TOKEN=
 FLEXPAY_CHECK_URL=https://backend.flexpay.cd/api/rest/v1/check
 FLEXPAY_CALLBACK_URL=${NEXT_PUBLIC_APP_URL}/api/callback/flexpay
 
-# Security � configure AT LEAST one in production
+# Security — configure AT LEAST one in production
 FLEXPAY_IP_WHITELIST=
 FLEXPAY_CALLBACK_TOKEN=
 
@@ -792,10 +866,10 @@ NEXT_PUBLIC_APP_URL=http://localhost:3000
 
 ### 1. FlexPay Service (`lib/flexpay.ts`)
 
-This is a **server-only** module � never import in `"use client"` files. Uses native `fetch()` instead of cURL.
+This is a **server-only** module — never import in `"use client"` files. Uses native `fetch()` instead of cURL.
 
 ```typescript
-// lib/flexpay.ts � SERVER ONLY (never "use client")
+// lib/flexpay.ts — SERVER ONLY (never "use client")
 import "server-only";
 
 const API_URL = (process.env.FLEXPAY_API_URL || "https://backend.flexpay.cd/api/rest/v1").replace(/\/+$/, "");
@@ -1037,7 +1111,7 @@ model FlexPayTransaction {
 }
 ```
 
-### 3. Route Handler � Initiate Payment (`app/api/checkout/start/route.ts`)
+### 3. Route Handler — Initiate Payment (`app/api/checkout/start/route.ts`)
 
 ```typescript
 // app/api/checkout/start/route.ts
@@ -1062,9 +1136,9 @@ export async function POST(req: NextRequest) {
   // 2. Parse + validate
   const { eventSlug, ticketTypeId, quantity, phone } = await req.json();
 
-  // 3. Fetch event & ticket type from DB�
+  // 3. Fetch event & ticket type from DB
   // const event = await prisma.event.findUnique({ where: { slug: eventSlug } });
-  // � validate stock, block self-purchase, etc.
+  // — validate stock, block self-purchase, etc.
 
   const totalPrice = 25.0; // from ticketType.price * quantity
   const reference = buildReference(1, userId); // event.id, user.id
@@ -1125,7 +1199,7 @@ export async function POST(req: NextRequest) {
 }
 ```
 
-### 4. Route Handler � Poll Status (`app/api/checkout/[id]/status/route.ts`)
+### 4. Route Handler — Poll Status (`app/api/checkout/[id]/status/route.ts`)
 
 ```typescript
 // app/api/checkout/[id]/status/route.ts
@@ -1170,9 +1244,12 @@ export async function GET(
     const txStatus = resp.data?.transaction?.status ?? null;
     const channel = resp.data?.transaction?.channel ?? null;
 
-    if (txStatus === "0") {
+    const tx = resp.data?.transaction;
+    // Montant confirmé par FlexPay = montant enregistré, sinon pas de crédit (vérification manuelle).
+    const sameAmount = tx?.amount != null && Number(tx.amount).toFixed(2) === Number(payment.amount).toFixed(2);
+    if (txStatus === "0" && sameAmount) {
       await finalizePayment(paymentId, channel);
-    } else if (txStatus === "1") {
+    } else if (["1", "3", "4", "5"].includes(String(txStatus))) {
       await prisma.payment.update({
         where: { id: paymentId },
         data: { status: "failed", channel },
@@ -1193,7 +1270,7 @@ export async function GET(
 }
 ```
 
-### 5. Client Component � Checkout Form (`app/checkout/[eventSlug]/page.tsx`)
+### 5. Client Component — Checkout Form (`app/checkout/[eventSlug]/page.tsx`)
 
 ```tsx
 "use client";
@@ -1252,7 +1329,7 @@ export default function CheckoutPage({ params }: { params: { eventSlug: string }
 
       <div>
         <label className="block text-sm font-mono uppercase tracking-wider mb-2">
-          Quantit�
+          Quantité
         </label>
         <select
           value={quantity}
@@ -1267,7 +1344,7 @@ export default function CheckoutPage({ params }: { params: { eventSlug: string }
 
       <div>
         <label className="block text-sm font-mono uppercase tracking-wider mb-2">
-          Num�ro Mobile Money
+          Numéro Mobile Money
         </label>
         <input
           type="tel"
@@ -1292,7 +1369,7 @@ export default function CheckoutPage({ params }: { params: { eventSlug: string }
 }
 ```
 
-### 6. Client Component � Pending Page with Polling (`app/checkout/pending/[paymentId]/page.tsx`)
+### 6. Client Component — Pending Page with Polling (`app/checkout/pending/[paymentId]/page.tsx`)
 
 ```tsx
 "use client";
@@ -1325,11 +1402,11 @@ export default function PendingPage({
           return;
         }
         if (data.status === "failed" || data.status === "cancelled") {
-          setMessage("Paiement �chou�. Veuillez r�essayer.");
+          setMessage("Paiement échoué. Veuillez réessayer.");
           return;
         }
         if (attempts.current >= MAX_ATTEMPTS) {
-          setMessage("D�lai d�pass�. Contactez le support si le paiement a �t� d�bit�.");
+          setMessage("Délai dépassé. Contactez le support si le paiement a été débité.");
           return;
         }
         setTimeout(check, 3000);
@@ -1353,7 +1430,7 @@ export default function PendingPage({
         Confirmation en attente
       </h2>
       <p className="text-on-surface-variant mb-4">
-        Veuillez confirmer le push sur votre t�l�phone pour finaliser le paiement.
+        Veuillez confirmer le push sur votre téléphone pour finaliser le paiement.
       </p>
       {message && (
         <p className="text-sm text-red-400 mt-4">{message}</p>
@@ -1366,11 +1443,12 @@ export default function PendingPage({
 ### 7. Callback Route Handler (`app/api/callback/flexpay/route.ts`)
 
 ```typescript
-// app/api/callback/flexpay/route.ts � PUBLIC (no auth)
+// app/api/callback/flexpay/route.ts — PUBLIC (no auth)
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db";
 import { logFlexPayTransaction } from "@/lib/audit";
 import { finalizePayment } from "@/lib/finalize";
+import { checkTransaction } from "@/lib/flexpay";
 
 // Verify the callback is genuinely from FlexPay.
 function callerIsTrusted(req: NextRequest): boolean {
@@ -1385,7 +1463,7 @@ function callerIsTrusted(req: NextRequest): boolean {
       req.headers.get("x-real-ip") ||
       "127.0.0.1";
     if (!ipList.includes(remote)) {
-      console.error(`[FlexPay callback] IP rejet�e: ${remote}`);
+      console.error(`[FlexPay callback] IP rejetée: ${remote}`);
       return false;
     }
   }
@@ -1404,7 +1482,7 @@ function callerIsTrusted(req: NextRequest): boolean {
       provided.length !== secret.length ||
       !crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(secret))
     ) {
-      console.error("[FlexPay callback] Jeton partag� invalide");
+      console.error("[FlexPay callback] Jeton partagé invalide");
       return false;
     }
   }
@@ -1466,9 +1544,14 @@ export async function POST(req: NextRequest) {
     return new Response("already processed", { status: 200 });
   }
 
-  if (code === "0") {
+  // Le corps du rappel ne prouve rien : la décision vient de la Check (vérifié en production).
+  const check = await checkTransaction(payment.flexpayOrderNumber ?? orderNumber);
+  const tx = check.data?.transaction;
+  const txStatus = tx?.status != null ? String(tx.status) : null;
+  const sameAmount = tx?.amount != null && Number(tx.amount).toFixed(2) === Number(payment.amount).toFixed(2);
+  if (txStatus === "0" && sameAmount) {
     await finalizePayment(payment.id, channel);
-  } else {
+  } else if (txStatus && ["1", "3", "4", "5"].includes(txStatus)) {
     await prisma.payment.update({
       where: { id: payment.id },
       data: { status: "failed", channel },
@@ -1489,7 +1572,7 @@ export async function POST(req: NextRequest) {
 ### 8. Finalize Payment (`lib/finalize.ts`)
 
 ```typescript
-// lib/finalize.ts � SERVER ONLY
+// lib/finalize.ts — SERVER ONLY
 import "server-only";
 import { prisma } from "@/lib/db";
 import crypto from "crypto";
@@ -1498,7 +1581,7 @@ export async function finalizePayment(
   paymentId: number,
   channel?: string | null
 ): Promise<boolean> {
-  // Atomic flip � prevents race between poll and callback
+  // Atomic flip — prevents race between poll and callback
   const updated = await prisma.payment.updateMany({
     where: { id: paymentId, status: "pending" },
     data: {
@@ -1564,7 +1647,7 @@ export async function startCheckout(
   formData: FormData
 ): Promise<{ error?: string; paymentId?: number }> {
   const session = await getServerSession();
-  if (!session?.user?.id) return { error: "Vous devez �tre connect�." };
+  if (!session?.user?.id) return { error: "Vous devez être connecté." };
 
   const phone = (formData.get("phone") as string)?.trim() || "";
   const quantity = Number(formData.get("quantity")) || 1;
@@ -1572,10 +1655,10 @@ export async function startCheckout(
   const userId = Number(session.user.id);
 
   if (!phone.match(/^[0-9+\s]{9,15}$/)) {
-    return { error: "Num�ro de t�l�phone invalide." };
+    return { error: "Numéro de téléphone invalide." };
   }
 
-  // � validate event, stock, self-purchase, etc �
+  // — validate event, stock, self-purchase, etc —
   const totalPrice = 25.0;
   const reference = buildReference(1, userId);
 
@@ -1613,7 +1696,7 @@ export async function startCheckout(
       where: { id: payment.id },
       data: { status: "failed" },
     });
-    return { error: resp.data?.message || "�chec de l'initialisation du paiement." };
+    return { error: resp.data?.message || "Échec de l'initialisation du paiement." };
   }
 
   await prisma.payment.update({
@@ -1630,32 +1713,32 @@ export async function startCheckout(
 
 | Concern | Solution |
 |---------|----------|
-| FlexPay token exposed to browser | `lib/flexpay.ts` uses `import "server-only"` � cannot be imported in Client Components |
+| FlexPay token exposed to browser | `lib/flexpay.ts` uses `import "server-only"` — cannot be imported in Client Components |
 | CSRF on Server Actions | Next.js 14+ auto-includes CSRF tokens on Server Actions (POST-only) |
 | CSRF on Route Handlers | Add your own token check or use `next-auth` CSRF |
 | Callback endpoint public | Verify with IP whitelist (`x-forwarded-for` + `x-real-ip`) AND/OR shared secret token |
 | Race condition (poll + callback) | `updateMany({ where: { status: "pending" } })` ensures exactly one wins |
 | Request timeout | `AbortSignal.timeout(30_000)` on FlexPay calls, 15s on check |
 | Rate limiting | Add `@upstash/ratelimit` or similar on `/api/checkout/start` |
-| Environment variables | `FLEXPAY_*` vars are NOT prefixed with `NEXT_PUBLIC_` � they stay server-side |
+| Environment variables | `FLEXPAY_*` vars are NOT prefixed with `NEXT_PUBLIC_` — they stay server-side |
 
 ### Next.js File Checklist
 
 ```
-? lib/flexpay.ts              � Service (initiate, check, helpers)
-? lib/finalize.ts             � Atomic finalize + QR + email
-? lib/audit.ts                � logFlexPayTransaction() wrapper
-? lib/db.ts                   � Prisma/Drizzle client
-? app/api/checkout/start/route.ts      � POST initiate
-? app/api/checkout/[id]/status/route.ts � GET poll
-? app/api/callback/flexpay/route.ts    � POST webhook (public)
-? app/checkout/[eventSlug]/page.tsx    � Checkout form (Client)
-? app/checkout/pending/[id]/page.tsx   � Polling page (Client)
-? app/payment/success/[id]/page.tsx    � Success page
-? app/payment/cancel/page.tsx          � Cancel page
-? app/payment/decline/page.tsx         � Decline page
-? prisma/schema.prisma                 � Payment + FlexPayTransaction models
-? .env.local                           � FlexPay env vars
+? lib/flexpay.ts              — Service (initiate, check, helpers)
+? lib/finalize.ts             — Atomic finalize + QR + email
+? lib/audit.ts                — logFlexPayTransaction() wrapper
+? lib/db.ts                   — Prisma/Drizzle client
+? app/api/checkout/start/route.ts      — POST initiate
+? app/api/checkout/[id]/status/route.ts — GET poll
+? app/api/callback/flexpay/route.ts    — POST webhook (public)
+? app/checkout/[eventSlug]/page.tsx    — Checkout form (Client)
+? app/checkout/pending/[id]/page.tsx   — Polling page (Client)
+? app/payment/success/[id]/page.tsx    — Success page
+? app/payment/cancel/page.tsx          — Cancel page
+? app/payment/decline/page.tsx         — Decline page
+? prisma/schema.prisma                 — Payment + FlexPayTransaction models
+? .env.local                           — FlexPay env vars
 ```
 
 ---
@@ -1663,14 +1746,14 @@ export async function startCheckout(
 ## Routes to Define (PHP)
 
 ```
-GET  /checkout/{slug}                    ? show checkout form
-POST /checkout/{slug}/start              ? initiate payment
-GET  /checkout/pending/{id}              ? waiting page with polling JS
-GET  /checkout/pending/{id}/status       ? JSON poll endpoint
-GET  /payment/success/{id}               ? success page
-GET  /payment/cancel                     ? cancelled page
-GET  /payment/decline                    ? declined page
-POST /callback/flexpay                   ? Mobile Money callback (public, no auth)
+GET  /checkout/{slug}                    → show checkout form
+POST /checkout/{slug}/start              → initiate payment
+GET  /checkout/pending/{id}              → waiting page with polling JS
+GET  /checkout/pending/{id}/status       → JSON poll endpoint
+GET  /payment/success/{id}               → success page
+GET  /payment/cancel                     → cancelled page
+GET  /payment/decline                    → declined page
+POST /callback/flexpay                   → Mobile Money callback (public, no auth)
 ```
 
 
@@ -1679,9 +1762,9 @@ POST /callback/flexpay                   ? Mobile Money callback (public, no aut
 ## Variante 2 : Architecture Laravel + Firebase/Firestore (Pattern Viteat)
 
 # FlexPay Mobile Money Integration 
-> **Con�u et partag� par : Michel Bengana**
+> **Conçu et partagé par : Michel Bengana**
 >
-> *Mon objectif est que cette comp�tence facilite l'int�gration de FlexPaie pour tous les d�veloppeurs, **peu importe le langage ou le framework qu'ils utilisent** (Node.js, Python, Java, Go, etc.). Ce document standardise l'architecture, les processus m�tier et les **termes techniques universels** (Initiation, Polling, Callback / Webhook, Idempotence). Les extraits de code en PHP, Laravel et Next.js servent de r�f�rence, mais la logique est transposable partout.*
+> *Mon objectif est que cette compétence facilite l'intégration de FlexPaie pour tous les développeurs, **peu importe le langage ou le framework qu'ils utilisent** (Node.js, Python, Java, Go, etc.). Ce document standardise l'architecture, les processus métier et les **termes techniques universels** (Initiation, Polling, Callback / Webhook, Idempotence). Les extraits de code en PHP, Laravel et Next.js servent de référence, mais la logique est transposable partout.*
 (Laravel + Firestore)
 
 ## Overview

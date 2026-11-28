@@ -31,6 +31,10 @@ class FlexPayStatusTest extends TestCase
         $this->assertTrue(FlexPayStatus::isFailed('1'));
         $this->assertTrue(FlexPayStatus::isFailed('failed'));
         $this->assertTrue(FlexPayStatus::isFailed('declined'));
+        // Statuts 3 (à rembourser), 4 (remboursé), 5 (annulé par le marchand) : échecs (doc v1.5).
+        $this->assertTrue(FlexPayStatus::isFailed('3'));
+        $this->assertTrue(FlexPayStatus::isFailed('4'));
+        $this->assertTrue(FlexPayStatus::isFailed('5'));
         $this->assertFalse(FlexPayStatus::isFailed('2'));
         $this->assertFalse(FlexPayStatus::isFailed('0'));
     }

@@ -5,6 +5,7 @@ namespace FlexPay\Laravel\Http\Controllers;
 use FlexPay\Laravel\Events\FlexPayPaymentCompleted;
 use FlexPay\Laravel\Events\FlexPayPaymentFailed;
 use FlexPay\Laravel\Models\FlexPayPayment;
+use FlexPay\Laravel\Services\FlexPayService;
 use FlexPay\Laravel\Support\FlexPayStatus;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -21,8 +22,9 @@ class FlexPayWebhookController extends Controller
         $payload = $request->all();
 
         Log::info('FlexPay Webhook reçu', [
-            'ip'      => $request->ip(),
-            'payload' => $payload,
+            'ip'          => $request->ip(),
+            'orderNumber' => $payload['orderNumber'] ?? null,
+            'reference'   => $payload['reference'] ?? null,
         ]);
 
         $orderNumber = $payload['orderNumber'] ?? null;
@@ -50,16 +52,26 @@ class FlexPayWebhookController extends Controller
             return response()->json(['status' => true, 'message' => 'Déjà traitée'], 200);
         }
 
-        // Validation du statut : Seul '0' correspond au succès
+        // Le corps du rappel n'est qu'un SIGNAL (n'importe qui peut l'envoyer) : la décision vient de la Check,
+        // relue côté serveur (vérifié en production, RapyoPay, novembre 2026).
+        $check = app(FlexPayService::class)->checkTransaction($payment->order_number ?: (string) $orderNumber);
+        $status = $check['is_completed'] ? FlexPayStatus::COMPLETED : ($check['is_failed'] ? FlexPayStatus::FAILED : FlexPayStatus::PENDING);
+        $amount = $check['amount'] ?? null;
+        $channel = $check['channel'] ?? $channel;
+
         if (FlexPayStatus::isCompleted($status)) {
-            // Sécurité montant : Vérifier la correspondance du montant (tolérance 0.01)
-            if ($amount !== null && abs($amount - (float) $payment->amount) > 0.01) {
-                Log::error('FlexPay Webhook : Divergence de montant !', [
-                    'attendu' => $payment->amount,
-                    'reçu'    => $amount,
+            // Montant et devise confirmés par FlexPay = ceux du paiement, sinon on NE crédite PAS et on laisse en
+            // attente pour vérification manuelle (jamais d'échec automatique : le client a été débité).
+            $checkCurrency = $check['currency'] ?? null; // absent de la vérification simulée
+            $currencyMismatch = $checkCurrency !== null && isset($payment->currency)
+                && strtoupper((string) $payment->currency) !== $checkCurrency;
+            if ($amount === null || abs($amount - (float) $payment->amount) > 0.01 || $currencyMismatch) {
+                Log::error('FlexPay Webhook : écart de montant ou de devise, paiement laissé en attente', [
+                    'paiement' => $payment->id,
+                    'attendu'  => $payment->amount,
+                    'confirmé' => $amount,
                 ]);
-                $payment->markAsFailed("Divergence de montant reçu : $amount vs {$payment->amount}", $payload);
-                return response()->json(['status' => false, 'message' => 'Montant incohérent'], 422);
+                return response()->json(['status' => true, 'message' => 'À vérifier manuellement'], 200);
             }
 
             $success = $payment->markAsCompleted($channel, $payload);

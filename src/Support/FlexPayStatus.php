@@ -51,7 +51,8 @@ class FlexPayStatus
     public static function isFailed(string|int|null $code): bool
     {
         $c = (string) $code;
-        return $c === self::FAILED || in_array($c, ['failed', 'declined', 'error', 'cancelled'], true);
+        // 3 = à rembourser, 4 = remboursé, 5 = annulé par le marchand (doc v1.5) : tous des échecs.
+        return $c === self::FAILED || in_array($c, ['3', '4', '5', 'failed', 'declined', 'error', 'cancelled'], true);
     }
 
     /**
